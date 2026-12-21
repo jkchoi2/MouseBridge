@@ -1,0 +1,7 @@
+/target/
+/dist/
+# For uploading from the owner's PC
+/upload.bat
+/scripts/upload.ps1
+# Private notes and old backups; never published
+/_local/
