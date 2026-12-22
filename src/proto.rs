@@ -8,6 +8,11 @@ use std::io::{Read, Write};
 
 /// Biggest single message accepted (a large image on the clipboard fits).
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// Messages bigger than this go in parts, so mouse and keys can go in between.
+pub const PART: usize = 64 * 1024;
+/// What this version can do, told inside the sealed Hello. (The introduction keeps
+/// saying 3, so version 0.5.0 still connects.) 4 = understands `Part`.
+pub const FEATURES: u32 = 4;
 /// Biggest introduction accepted from a PC that has not proved who it is yet.
 const MAX_INTRO: usize = 4096;
 
@@ -72,6 +77,46 @@ pub enum Msg {
     FileEnd { id: u32, ok: bool },
     FilesDone { files: u32, bytes: u64 },
     Ping,
+    /// A piece of a big message (postcard bytes); `last` completes it.
+    Part { last: bool, bytes: Vec<u8> },
+}
+
+/// Puts the pieces of a big message back together.
+#[derive(Default)]
+pub struct Joiner {
+    buf: Vec<u8>,
+}
+
+impl Joiner {
+    /// Err = too big or damaged; the link should end.
+    pub fn add(&mut self, last: bool, bytes: Vec<u8>) -> Result<Option<Msg>, ()> {
+        if self.buf.len() + bytes.len() > MAX_FRAME {
+            return Err(());
+        }
+        self.buf.extend_from_slice(&bytes);
+        if !last {
+            return Ok(None);
+        }
+        let whole = std::mem::take(&mut self.buf);
+        match postcard::from_bytes::<Msg>(&whole) {
+            Ok(Msg::Part { .. }) | Err(_) => Err(()),
+            Ok(m) => Ok(Some(m)),
+        }
+    }
+}
+
+/// A message as one or more frames' worth of plain bytes: itself, or its parts.
+pub fn plain_pieces(msg: &Msg, parts: bool) -> Vec<Vec<u8>> {
+    let plain = postcard::to_allocvec(msg).expect("encode");
+    if !parts || plain.len() <= PART {
+        return vec![plain];
+    }
+    let n = plain.len().div_ceil(PART);
+    plain
+        .chunks(PART)
+        .enumerate()
+        .map(|(i, c)| postcard::to_allocvec(&Msg::Part { last: i + 1 == n, bytes: c.to_vec() }).expect("encode"))
+        .collect()
 }
 
 /// The unencrypted introduction at the start of every link.
@@ -104,11 +149,15 @@ impl Cipher {
     }
 
     pub fn seal(&self, msg: &Msg) -> Vec<u8> {
+        self.seal_plain(&postcard::to_allocvec(msg).expect("encode"))
+    }
+
+    /// Seal bytes that are already an encoded message.
+    pub fn seal_plain(&self, plain: &[u8]) -> Vec<u8> {
         use rand::RngCore;
-        let plain = postcard::to_allocvec(msg).expect("encode");
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ct = self.0.encrypt(Nonce::from_slice(&nonce), plain.as_slice()).expect("encrypt");
+        let ct = self.0.encrypt(Nonce::from_slice(&nonce), plain).expect("encrypt");
         let mut frame = Vec::with_capacity(4 + 12 + ct.len());
         frame.extend_from_slice(&((12 + ct.len()) as u32).to_be_bytes());
         frame.extend_from_slice(&nonce);
@@ -160,6 +209,39 @@ mod tests {
             Some(Msg::Clipboard { data: ClipData::Text(t), .. }) => assert_eq!(t, text),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn big_messages_arrive_whole_in_parts() {
+        let a = Cipher::from_bytes(&[3u8; 32]);
+        let text: String = (0..300_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let msg = Msg::Clipboard { id: 9, data: ClipData::Text(text.clone()) };
+        let pieces = plain_pieces(&msg, true);
+        assert!(pieces.len() >= 5);
+        let mut j = Joiner::default();
+        let mut got = None;
+        for p in &pieces {
+            let frame = a.seal_plain(p);
+            let body = read_frame(&mut &frame[..]).unwrap();
+            assert!(body.len() <= PART + 64);
+            match a.open(&body) {
+                Some(Msg::Part { last, bytes }) => got = j.add(last, bytes).unwrap(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        match got {
+            Some(Msg::Clipboard { data: ClipData::Text(t), .. }) => assert_eq!(t, text),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Small messages, and links to PCs that don't know parts, stay whole.
+        assert_eq!(plain_pieces(&Msg::Ping, true).len(), 1);
+        assert_eq!(plain_pieces(&msg, false).len(), 1);
+        // Too big in total, or a part inside a part, ends the link.
+        let mut j = Joiner::default();
+        assert!(j.add(false, vec![0; MAX_FRAME]).is_ok());
+        assert!(j.add(true, vec![0; 1]).is_err());
+        let inner = postcard::to_allocvec(&Msg::Part { last: true, bytes: vec![1] }).unwrap();
+        assert!(Joiner::default().add(true, inner).is_err());
     }
 
     #[test]

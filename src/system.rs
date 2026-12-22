@@ -7,9 +7,9 @@ mod imp {
     use crate::lang::t;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -24,12 +24,30 @@ mod imp {
         }
     }
 
+    fn mark() -> Vec<u16> {
+        wide(if cfg!(feature = "testmode") { "Local\\MouseBridge.Test" } else { "Local\\MouseBridge.OneCopy" })
+    }
+
+    /// Is a copy running, with whatever rights?
+    #[cfg_attr(feature = "testmode", allow(dead_code))]
+    pub fn another_copy() -> bool {
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, mark().as_ptr());
+            if h.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            CloseHandle(h);
+            true
+        }
+    }
+
     /// False when another copy already runs. (Two copies would take the link and the
     /// mouse from each other.) The mark lives as long as this process.
     pub fn only_copy() -> bool {
         unsafe {
-            let h = CreateMutexW(std::ptr::null(), 0, wide(if cfg!(feature = "testmode") { "Local\\MouseBridge.Test" } else { "Local\\MouseBridge.OneCopy" }).as_ptr());
-            h.is_null() || GetLastError() != ERROR_ALREADY_EXISTS
+            CreateMutexW(std::ptr::null(), 0, mark().as_ptr());
+            // "Access denied": the other copy runs as administrator.
+            !matches!(GetLastError(), ERROR_ALREADY_EXISTS | ERROR_ACCESS_DENIED)
         }
     }
 
@@ -66,11 +84,40 @@ mod imp {
         c.old_copy_running.store(old, Ordering::SeqCst);
     }
 
+    fn note_admin_front() {
+        let c = core::core();
+        let s = c.settings();
+        // Only matters on a PC whose mouse goes to others.
+        if s.order().len() > 1 && s.may_steer(&core::this_machine_name()) && !c.admin_front.swap(true, Ordering::SeqCst) {
+            core::log(t(
+                "The program in front runs as administrator, so the mouse can't leave this PC. See the message in the window",
+                "앞에 있는 프로그램이 관리자 권한이라 마우스가 다른 PC로 넘어갈 수 없습니다. 창의 안내를 보세요",
+            ));
+        }
+    }
+
     pub fn watch_rivals() {
         std::thread::spawn(|| loop {
             look(unsafe { GetCurrentProcessId() });
-            std::thread::sleep(Duration::from_secs(4));
+            // In front twice in a row: not just a passing window.
+            let mut higher = 0;
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_secs(1));
+                higher = if crate::admin::front_is_higher() { higher + 1 } else { 0 };
+                if higher == 2 {
+                    note_admin_front();
+                }
+            }
         });
+    }
+
+    /// Threads that carry the mouse run before ordinary work, so a busy PC can't make the
+    /// cursor stutter. (The hooks themselves run at the highest level.)
+    pub fn raise_priority() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
     }
 
     /// Let other PCs on the local network in (Windows asks for permission first).
@@ -91,6 +138,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    pub fn raise_priority() {}
     pub fn use_real_pixels() {}
     pub fn only_copy() -> bool {
         true

@@ -30,9 +30,14 @@ pub fn run() {
             Some("main") => c.set_control(Control::OneWay(w[1].to_string())),
             Some("order") => c.arrange(w[1..].iter().map(|s| s.to_string()).collect()),
             Some("port") => {
-                let mut s = c.settings();
+                let mut s = c.settings_copy();
                 s.port = n(1) as u16;
                 c.apply(s);
+            }
+            // A big message (like a large copied image) to place n(1), n(2) bytes long.
+            Some("big") => {
+                let names = vec!["x".repeat(n(2).max(0) as usize)];
+                println!("sent={}", crate::net::send(n(1) as usize, crate::proto::Msg::DragOffer { names }));
             }
             Some("send") => crate::files::send_files(n(1) as usize, vec![w[2].into()]),
             Some("state") => {

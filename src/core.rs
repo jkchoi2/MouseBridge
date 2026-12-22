@@ -231,6 +231,10 @@ pub fn load_settings(save_default: bool) -> Settings {
         Err(_) => Settings::default(),
     };
     s.migrate(&this_machine_name());
+    // Test copies stay off the port of a real copy running on the same PC.
+    if let Some(p) = test_env("MB_PORT").and_then(|p| p.parse().ok()) {
+        s.port = p;
+    }
     if !crate::pairing::identity_ok(&s.identity) {
         s.identity = crate::pairing::new_identity();
     }
@@ -297,7 +301,8 @@ pub struct PairAsk {
 }
 
 pub struct Core {
-    pub settings: RwLock<Settings>,
+    /// Read on every mouse event, so it is shared, not copied.
+    pub settings: RwLock<Arc<Settings>>,
     /// Bumped on Apply so every link reconnects with the new names.
     pub generation: AtomicU64,
     /// Bumped whenever settings change in the background (a PC added or approved).
@@ -317,6 +322,8 @@ pub struct Core {
     /// The original program, or an older copy of this one, is running and fights for the mouse.
     pub original_running: AtomicBool,
     pub old_copy_running: AtomicBool,
+    /// A program with more rights was in front, which hides the mouse from this one.
+    pub admin_front: AtomicBool,
     pub started: Instant,
     pub screenshot_mode: bool,
 }
@@ -340,7 +347,7 @@ pub fn init(settings: Settings, screenshot_mode: bool) -> Arc<Core> {
     let my = settings.my_slot();
     let core = Arc::new(Core {
         links: Mutex::new(link_states(&settings)),
-        settings: RwLock::new(settings),
+        settings: RwLock::new(Arc::new(settings)),
         generation: AtomicU64::new(0),
         revision: AtomicU64::new(0),
         active_slot: Mutex::new(my),
@@ -353,6 +360,7 @@ pub fn init(settings: Settings, screenshot_mode: bool) -> Arc<Core> {
         clip_alert: Mutex::new(None),
         original_running: AtomicBool::new(false),
         old_copy_running: AtomicBool::new(false),
+        admin_front: AtomicBool::new(false),
         started: Instant::now(),
         screenshot_mode,
     });
@@ -432,8 +440,12 @@ fn merge_layout(mine: &Settings, me: &str, sender: &str, order: &[String], stamp
 }
 
 impl Core {
-    pub fn settings(&self) -> Settings {
+    pub fn settings(&self) -> Arc<Settings> {
         self.settings.read().unwrap().clone()
+    }
+    /// A copy to change and hand to `apply`.
+    pub fn settings_copy(&self) -> Settings {
+        (**self.settings.read().unwrap()).clone()
     }
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -443,13 +455,13 @@ impl Core {
         crate::tray::set_autostart(s.start_with_windows);
         *self.links.lock().unwrap() = link_states(&s);
         *self.active_slot.lock().unwrap() = s.my_slot();
-        *self.settings.write().unwrap() = s;
+        *self.settings.write().unwrap() = Arc::new(s);
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
-    fn change(&self, f: impl FnOnce(&mut Settings)) -> Settings {
+    fn change(&self, f: impl FnOnce(&mut Settings)) -> Arc<Settings> {
         let s = {
             let mut g = self.settings.write().unwrap();
-            f(&mut g);
+            f(Arc::make_mut(&mut g));
             g.clone()
         };
         save_settings(&s);
@@ -498,7 +510,8 @@ impl Core {
     pub fn save_options(&self, s: Settings) {
         crate::tray::set_autostart(s.start_with_windows);
         // Only the options: a PC approved a moment ago must not be overwritten.
-        let mut g = self.settings.write().unwrap();
+        let mut guard = self.settings.write().unwrap();
+        let g = Arc::make_mut(&mut guard);
         g.language = s.language;
         g.share_clipboard = s.share_clipboard;
         g.share_images = s.share_images;
@@ -558,7 +571,7 @@ impl Core {
 
     pub fn send_layout(&self) {
         let s = self.settings();
-        crate::net::broadcast(crate::proto::Msg::Layout { order: s.order(), stamp: s.layout_stamp, control: s.control });
+        crate::net::broadcast(crate::proto::Msg::Layout { order: s.order(), stamp: s.layout_stamp, control: s.control.clone() });
     }
 
     /// Remember where an approved PC was reached.
@@ -576,7 +589,7 @@ impl Core {
     /// Put the PCs in this left-to-right order and reconnect so every link matches
     /// its place. `stamp` tells which arrangement is newer.
     fn set_order(&self, order: Vec<String>, stamp: u64, control: Control) {
-        let mut s = self.settings();
+        let mut s = self.settings_copy();
         let mut machines: [String; SLOTS] = std::array::from_fn(|_| String::new());
         for (i, m) in order.into_iter().take(SLOTS).enumerate() {
             machines[i] = m;
@@ -592,7 +605,7 @@ impl Core {
     /// The person rearranged the PCs here: keep it and tell the other PCs.
     pub fn arrange(&self, order: Vec<String>) {
         let s = self.settings();
-        let (stamp, control) = (s.next_stamp(), s.control);
+        let (stamp, control) = (s.next_stamp(), s.control.clone());
         // Sent before reconnecting; after reconnecting both PCs swap arrangements
         // again anyway, and the newer one wins.
         crate::net::broadcast(crate::proto::Msg::Layout { order: order.clone(), stamp, control: control.clone() });

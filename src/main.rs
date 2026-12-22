@@ -1,6 +1,7 @@
 // No console window next to the program, in any build.
 #![windows_subsystem = "windows"]
 
+mod admin;
 mod app;
 mod clip;
 mod core;
@@ -52,9 +53,13 @@ fn main() -> eframe::Result<()> {
     // Started by Windows at sign-in: go straight to the tray, like the original.
     let start_hidden = args.iter().any(|a| a == "--tray") && screenshot.is_none();
 
+    if screenshot.is_none() && admin::at_start(&args, start_hidden) {
+        return Ok(());
+    }
+
     if screenshot.is_none() && !system::only_copy() {
         // Already running (maybe hidden in the tray): bring that one up instead.
-        if !start_hidden {
+        if !start_hidden && !admin::ask_to_show() {
             tray::show_window();
         }
         return Ok(());
@@ -66,6 +71,7 @@ fn main() -> eframe::Result<()> {
     core::init(settings, screenshot.is_some());
     if screenshot.is_none() {
         tray::set_autostart(autostart);
+        admin::listen();
         cursor::reset_at_start();
         net::start();
         input::start();
@@ -73,7 +79,7 @@ fn main() -> eframe::Result<()> {
         files::start();
         system::watch_rivals();
     }
-    core::log(tr!("Mouse Bridge {} started", "Mouse Bridge {} 시작", env!("CARGO_PKG_VERSION")));
+    core::log(tr!("Mouse Bridge {} started", "Mouse Bridge {} 시작", env!("MB_VERSION")));
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(tray::WINDOW_TITLE)

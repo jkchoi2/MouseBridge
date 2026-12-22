@@ -32,6 +32,52 @@ pub const INJECT_MARK: usize = 0x4D42_5247;
 pub const HIDE_MOUSE_Y: i32 = 4;
 /// How long to wait for the catcher to learn about a drag before switching anyway.
 pub const DRAG_PROBE: Duration = Duration::from_millis(400);
+/// Right after crossing, going back through the same side needs a push this long, so a
+/// hand that wobbles at the edge doesn't send the cursor back and forth.
+pub const PUSH_BACK_PX: i32 = 16;
+/// ...until the cursor has gone this far from that side; then it crosses at a touch again.
+pub const REARM_PX: i32 = 24;
+
+/// The side the cursor came in through, and how far it was pushed back against it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Entry {
+    side: Side,
+    /// The outermost pixel on that side.
+    edge: i32,
+    push: i32,
+}
+
+impl Entry {
+    fn new(side: Side, edge: i32) -> Option<Entry> {
+        Some(Entry { side, edge, push: 0 })
+    }
+    /// How far inside from that side (negative: pushed past it), for the leftmost and
+    /// rightmost point the cursor reached.
+    fn depth(&self, min_x: i32, max_x: i32) -> i32 {
+        match self.side {
+            Side::Left => min_x - self.edge,
+            Side::Right => self.edge - max_x,
+        }
+    }
+}
+
+/// May the cursor cross at `pushed`? `depth` is how far inside the entry side it is.
+fn edge_guard(entry: &mut Option<Entry>, pushed: Option<Side>, depth: i32) -> bool {
+    let Some(e) = entry else { return pushed.is_some() };
+    if depth >= REARM_PX {
+        *entry = None;
+        return pushed.is_some();
+    }
+    if pushed != Some(e.side) {
+        return pushed.is_some();
+    }
+    e.push += (-depth).max(0);
+    if e.push >= PUSH_BACK_PX {
+        *entry = None;
+        return true;
+    }
+    false
+}
 
 // ---- what the hooks may read (no locks) ----
 
@@ -68,8 +114,13 @@ fn has_bit(set: &[AtomicU64; 4], vk: u32) -> bool {
 }
 
 enum HookEv {
-    /// Where the cursor goes, and how far the mouse itself moved for it.
-    LocalMove { x: i32, y: i32, travel: i32 },
+    /// Where the cursor goes, how far the mouse itself moved for it, and the leftmost and
+    /// rightmost points of moves handled together.
+    LocalMove { x: i32, y: i32, travel: i32, min_x: i32, max_x: i32 },
+    /// A click made by another program (remote desktop, a macro) while this PC steers
+    /// another one: the person is using this PC from elsewhere.
+    #[cfg_attr(feature = "testmode", allow(dead_code))]
+    ForeignClick,
     Move(i32, i32),
     Button(Button, bool),
     Wheel(i32, bool),
@@ -87,6 +138,7 @@ fn emit(ev: HookEv) {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum MouseEv {
     Move(i32, i32),
     Button(Button, bool),
@@ -108,7 +160,7 @@ pub fn hook_mouse(ev: MouseEv) -> bool {
         match ev {
             MouseEv::Move(x, y) => {
                 let from = platform::cursor_pos();
-                emit(HookEv::LocalMove { x, y, travel: (x - from.0).abs() + (y - from.1).abs() });
+                emit(HookEv::LocalMove { x, y, travel: (x - from.0).abs() + (y - from.1).abs(), min_x: x, max_x: x });
             }
             MouseEv::Button(_, true) => emit(HookEv::LocalClick),
             _ => {}
@@ -142,6 +194,16 @@ pub fn hook_mouse(ev: MouseEv) -> bool {
             emit(HookEv::Wheel(d, h));
             true
         }
+    }
+}
+
+/// Called by the mouse hook for input made by another program (remote desktop tools,
+/// macros). It always stays on this PC and never crosses to another one: such a pointer
+/// is not the mouse on the desk. Never swallowed.
+#[cfg_attr(feature = "testmode", allow(dead_code))]
+pub fn hook_foreign_mouse(ev: MouseEv) {
+    if MODE.load(SeqCst) != 0 && matches!(ev, MouseEv::Button(_, true)) {
+        emit(HookEv::ForeignClick);
     }
 }
 
@@ -226,6 +288,9 @@ struct State {
     /// Recent movement of this PC's own mouse (small jitter must not count as use).
     travel: i32,
     last_local: Option<Instant>,
+    /// Where the cursor came back to this PC, and where another PC's cursor came in.
+    entry_here: Option<Entry>,
+    entry_remote: Option<Entry>,
 }
 
 /// This much movement of a PC's own mouse within MOVE_WINDOW counts as using it.
@@ -264,6 +329,8 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         return_pos: platform::primary_center(),
         travel: 0,
         last_local: None,
+        entry_here: None,
+        entry_remote: None,
     });
     f(s)
 }
@@ -489,6 +556,7 @@ fn give_to(s: &mut State, slot: usize, enter_side: Side, y: f32) {
     platform::set_cursor(p.0, p.1);
     s.last_jump = Instant::now();
     s.active_here = false;
+    s.entry_here = None;
     net::send(slot, Msg::Enter { side: enter_side, y });
     set_active(Some(slot));
 }
@@ -507,10 +575,12 @@ fn take_back(s: &mut State, side: Option<Side>, y: f32) {
         net::send(old, Msg::Release);
     }
     let b = platform::virtual_bounds();
+    const INSET: i32 = 2;
     let (x, yy) = match side {
-        Some(side) => entry_point(&platform::monitors(), side, b.y_from(y) as i32, 2),
+        Some(side) => entry_point(&platform::monitors(), side, b.y_from(y) as i32, INSET),
         None => platform::primary_center(),
     };
+    s.entry_here = side.and_then(|side| Entry::new(side, if side == Side::Left { x - INSET } else { x + INSET }));
     if s.drag_out.is_some() {
         set_drag_out(s, None);
         crate::files::hide_catcher();
@@ -576,6 +646,7 @@ fn switch_to_slot(s: &mut State, n: usize) {
 // ---- the worker: everything the hooks hand over ----
 
 fn worker(rx: Receiver<HookEv>) {
+    crate::system::raise_priority();
     let mut pending: Option<HookEv> = None;
     loop {
         let ev = match pending.take() {
@@ -602,13 +673,15 @@ fn worker(rx: Receiver<HookEv>) {
                 }
                 HookEv::Move(dx, dy)
             }
-            HookEv::LocalMove { mut x, mut y, mut travel } => {
+            HookEv::LocalMove { mut x, mut y, mut travel, mut min_x, mut max_x } => {
                 while let Ok(next) = rx.try_recv() {
                     match next {
-                        HookEv::LocalMove { x: a, y: b, travel: t } => {
+                        HookEv::LocalMove { x: a, y: b, travel: t, min_x: lo, max_x: hi } => {
                             x = a;
                             y = b;
                             travel += t;
+                            min_x = min_x.min(lo);
+                            max_x = max_x.max(hi);
                         }
                         other => {
                             pending = Some(other);
@@ -616,7 +689,7 @@ fn worker(rx: Receiver<HookEv>) {
                         }
                     }
                 }
-                HookEv::LocalMove { x, y, travel }
+                HookEv::LocalMove { x, y, travel, min_x, max_x }
             }
             other => other,
         };
@@ -675,7 +748,7 @@ fn handle(s: &mut State, ev: HookEv) {
                     take_back(s, None, 0.5);
                 }
                 let c = core::core();
-                c.apply(c.settings());
+                c.apply(c.settings_copy());
             }
         }
         HookEv::DragRelease => {
@@ -692,15 +765,32 @@ fn handle(s: &mut State, ev: HookEv) {
             }
             set_pull(s, None);
         }
-        HookEv::LocalMove { x, y, travel } => local_move(s, x, y, travel),
+        HookEv::LocalMove { x, y, travel, min_x, max_x } => local_move(s, x, y, travel, min_x, max_x),
+        HookEv::ForeignClick => {
+            if s.mode != Mode::Local {
+                take_back(s, None, 0.5);
+                core::log(t(
+                    "This PC was clicked by remote control or another program, so its mouse came back here",
+                    "원격 제어나 다른 프로그램이 이 PC를 클릭해서 마우스를 이 PC로 되돌렸습니다",
+                ));
+            }
+        }
     }
 }
 
 /// The physical mouse moved on this PC while it has control: switch at a side?
-fn local_move(s: &mut State, x: i32, y: i32, travel: i32) {
+fn local_move(s: &mut State, x: i32, y: i32, travel: i32, min_x: i32, max_x: i32) {
     if s.mode != Mode::Local {
         return;
     }
+    let mons = platform::monitors();
+    // The farthest point toward each side counts, also when moves were handled together.
+    let pushed = match pushed_side(&mons, min_x, y, false) {
+        Some(Side::Left) => Some(Side::Left),
+        _ => pushed_side(&mons, max_x, y, false).filter(|s| *s == Side::Right),
+    };
+    let depth = s.entry_here.map_or(0, |e| e.depth(min_x, max_x));
+    let pushed = pushed.filter(|_| edge_guard(&mut s.entry_here, pushed, depth));
     if s.controlled_by.is_some() {
         // Both mice move this cursor; the other PC's movement goes on from here.
         let m = platform::monitors();
@@ -735,7 +825,7 @@ fn local_move(s: &mut State, x: i32, y: i32, travel: i32) {
     }
     let Some(my) = settings.my_slot() else { return };
     let b = platform::virtual_bounds();
-    let Some(side) = pushed_side(&platform::monitors(), x, y, false) else {
+    let Some(side) = pushed else {
         if s.probe_since.take().is_some() {
             crate::files::hide_catcher();
         }
@@ -776,6 +866,7 @@ fn local_move(s: &mut State, x: i32, y: i32, travel: i32) {
             },
         }
     }
+    let _ = x;
     give_to(s, target, opposite(side), b.y_ratio(y as f64));
     if s.drag_out.is_some() {
         // The other PC shows the "copy" cursor while the files hover over it.
@@ -845,8 +936,10 @@ pub fn on_remote(slot: usize, msg: Msg) {
         Msg::Enter { side, y } => {
             s.controlled_by = Some(slot);
             let b = platform::virtual_bounds();
-            let (x, y) = entry_point(&platform::monitors(), side, b.y_from(y) as i32, 1);
+            const INSET: i32 = 1;
+            let (x, y) = entry_point(&platform::monitors(), side, b.y_from(y) as i32, INSET);
             s.vpos = (x as f64, y as f64);
+            s.entry_remote = Entry::new(side, if side == Side::Left { x - INSET } else { x + INSET });
             platform::move_abs(s.vpos.0 as i32, s.vpos.1 as i32);
             // If this PC was itself sending input elsewhere, stop.
             if let Mode::Controlling(other) = s.mode {
@@ -891,6 +984,8 @@ pub fn on_remote(slot: usize, msg: Msg) {
             let (tx, ty) = ((s.vpos.0 + dx as f64) as i32, (s.vpos.1 + dy as f64) as i32);
             // Moving off the top or bottom is not a push against a side.
             let pushed = pushed_side(&mons, tx, ty.clamp(b.top, b.bottom()), true);
+            let depth = s.entry_remote.map_or(0, |e| e.depth(tx, tx));
+            let pushed = pushed.filter(|_| edge_guard(&mut s.entry_remote, pushed, depth));
             let (x, y) = monitor_near(&mons, tx, ty).map_or((tx, ty), |m| m.nearest(tx, ty));
             let (x, y) = (x as f64, y as f64);
             s.vpos = (x, y);
@@ -1024,7 +1119,7 @@ pub fn start() {
 
 #[cfg(all(windows, not(feature = "testmode")))]
 mod platform {
-    use super::{hook_key, hook_mouse, Bounds, MouseEv, INJECT_MARK};
+    use super::{hook_foreign_mouse, hook_key, hook_mouse, Bounds, MouseEv, INJECT_MARK};
     use crate::lang::tr;
     use crate::proto::Button;
     use std::mem::size_of;
@@ -1048,6 +1143,8 @@ mod platform {
     /// cleared it, and the other one stayed dead for good.)
     static REDO_MOUSE: AtomicBool = AtomicBool::new(false);
     static REDO_KEY: AtomicBool = AtomicBool::new(false);
+    /// This program moved the cursor itself (that does not call the hook).
+    static MOVED_HERE: AtomicBool = AtomicBool::new(false);
 
     /// Every monitor's rectangle (asked again at most twice a second).
     pub fn monitors() -> Vec<Bounds> {
@@ -1090,6 +1187,7 @@ mod platform {
     }
 
     pub fn set_cursor(x: i32, y: i32) {
+        MOVED_HERE.store(true, SeqCst);
         unsafe {
             SetCursorPos(x, y);
         }
@@ -1168,6 +1266,7 @@ mod platform {
         if code == HC_ACTION as i32 {
             LAST_MOUSE.store(unsafe { GetTickCount() }, SeqCst);
             let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+            let foreign = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
             if info.dwExtraInfo != INJECT_MARK {
                 let hi = (info.mouseData >> 16) as u16;
                 let pt: POINT = info.pt;
@@ -1187,10 +1286,10 @@ mod platform {
                     WM_MOUSEHWHEEL => Some(MouseEv::Wheel(hi as i16 as i32, true)),
                     _ => None,
                 };
-                if let Some(ev) = ev {
-                    if hook_mouse(ev) {
-                        return 1;
-                    }
+                match ev {
+                    Some(ev) if foreign => hook_foreign_mouse(ev),
+                    Some(ev) if hook_mouse(ev) => return 1,
+                    _ => {}
                 }
             }
         }
@@ -1201,7 +1300,9 @@ mod platform {
         if code == HC_ACTION as i32 {
             LAST_KEY.store(unsafe { GetTickCount() }, SeqCst);
             let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            if info.dwExtraInfo != INJECT_MARK {
+            // Keys typed by another program (remote desktop, a macro) stay on this PC.
+            let foreign = info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+            if info.dwExtraInfo != INJECT_MARK && !foreign {
                 let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let extended = info.flags & LLKHF_EXTENDED != 0;
                 if hook_key(info.vkCode, info.scanCode, extended, down) {
@@ -1255,7 +1356,8 @@ mod platform {
                         // While someone types, the check above can't see a dead mouse hook;
                         // a cursor that moves without the hook being called can.
                         let (pos, seen) = (cursor_pos(), LAST_MOUSE.load(SeqCst));
-                        if pos != last_pos && seen == last_seen {
+                        let moved_here = MOVED_HERE.swap(false, SeqCst);
+                        if pos != last_pos && seen == last_seen && !moved_here {
                             redo.store(true, SeqCst);
                         }
                         last_pos = pos;
@@ -1373,6 +1475,36 @@ mod tests {
         assert_eq!(pushed_side(&m, 1925, 1060, false), None);
         let p = entry_point(&m, Side::Right, 1070, 2);
         assert_eq!(p, (3197, 1023));
+    }
+
+    #[test]
+    fn a_wobble_at_the_edge_does_not_cross_back() {
+        // Came in through the right side, whose last pixel is x = 1919.
+        let mut e = Entry::new(Side::Right, 1919);
+        let depth = |e: &Option<Entry>, x: i32| e.map_or(0, |e| e.depth(x, x));
+        // A few pixels back against the side: stays.
+        for x in [1919, 1921, 1922, 1920] {
+            let d = depth(&e, x);
+            assert!(!edge_guard(&mut e, Some(Side::Right), d), "x={x}");
+        }
+        // A real push goes through.
+        let d = depth(&e, 1935);
+        assert!(edge_guard(&mut e, Some(Side::Right), d));
+        assert!(e.is_none());
+        // Once well inside, the side works at a touch again.
+        let mut e = Entry::new(Side::Right, 1919);
+        let d = depth(&e, 1890);
+        assert!(!edge_guard(&mut e, None, d));
+        assert!(e.is_none());
+        assert!(edge_guard(&mut e, Some(Side::Right), 0));
+        // The other side is never held back.
+        let mut e = Entry::new(Side::Right, 1919);
+        assert!(edge_guard(&mut e, Some(Side::Left), 5));
+        // Sliding along the side without pushing does not add up.
+        let mut e = Entry::new(Side::Left, 0);
+        for _ in 0..100 {
+            assert!(!edge_guard(&mut e, Some(Side::Left), 0));
+        }
     }
 
     #[test]

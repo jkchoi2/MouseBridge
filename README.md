@@ -37,17 +37,32 @@ Quit *Mouse without Borders* first if you use it: two such programs fight over t
 - Read the yellow message at the top of the window, if there is one.
 - Press **Allow in firewall** once on both PCs. The program uses TCP and UDP port 15110.
 - With several monitors, push against the *outer* edge of the outermost one.
+- Right after crossing, going back the same way needs a short push, so a wobbling hand doesn't send the cursor back and forth.
 - The log is in `%APPDATA%\MouseBridge\log.txt`. It never contains what you copy or type.
+
+## Administrator programs
+
+While a program that runs as administrator is in front (Task Manager, some trading and
+security programs), Windows hides the mouse from ordinary programs, and the cursor can't
+leave that PC. Turn on **Settings > Also work in front of administrator programs** and
+answer *Yes* once. Mouse Bridge then copies itself to `C:\Program Files\MouseBridge` and
+runs as administrator from then on, without asking again.
+
+- It is needed on the PC whose mouse you use. Turn it on for a controlled PC as well if you want to use its administrator windows. The controlling PC can then operate those too.
+- To update, start the newer `MouseBridge.exe` and answer *Yes*.
+- Turning the option off removes the copy and goes back to your own file.
 
 ## Limits
 
-- Windows run as administrator (such as Task Manager) and the lock screen cannot be controlled.
+- The lock screen and the dimmed permission screen of Windows cannot be controlled. Windows run as administrator can only be controlled with the option above.
+- Input from remote desktop tools (such as Chrome Remote Desktop) and from macro programs always stays on the PC it was made on. It never crosses to another PC, and a click from it brings the mouse back to that PC.
+- With that option on, files dragged from a network drive letter (such as `Z:`) may not be found.
 - Files are copied by dragging, not with Ctrl+C / Ctrl+V.
 - Windows 10 and 11, 64-bit.
 
 ## Building
 
-Install [Rust](https://rustup.rs) with the MSVC toolchain, then:
+Install [Rust](https://rustup.rs) with the MSVC toolchain and the Windows SDK (it adds the version shown in the file's Properties), then:
 
 ```powershell
 .\scripts\build.ps1

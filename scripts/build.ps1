@@ -1,7 +1,7 @@
 # Builds the program and puts it in dist\MouseBridge.exe.
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
-cargo build --release
+cargo build --release  # needs the Windows SDK for the version resource
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 New-Item -ItemType Directory -Force dist | Out-Null
 $exe = 'dist\MouseBridge.exe'

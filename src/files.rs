@@ -341,7 +341,11 @@ fn handle(slot: usize, msg: Msg) {
             }
             if touched && !cfg!(feature = "testmode") {
                 // Like the original, open the folder so the files are easy to find.
-                show_received(root, items);
+                #[cfg(windows)]
+                let_explorer_come_forward();
+                if !crate::admin::show_received(&root, &items) {
+                    show_received(root, items);
+                }
             }
         }
         _ => {}
@@ -421,8 +425,8 @@ pub fn show_received(_root: PathBuf, _items: Vec<PathBuf>) {}
 
 #[cfg(windows)]
 mod catcher {
-    use super::set_dragged;
     use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows::core::{implement, Ref, Result as WinResult};
     use windows::Win32::Foundation::{HWND, POINTL};
@@ -436,6 +440,13 @@ mod catcher {
 
     pub const SIZE: i32 = 48;
     static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
+    /// Who is told about dragged files.
+    static TELL: OnceLock<fn(Vec<PathBuf>)> = OnceLock::new();
+
+    /// The window may live in the helper process (see admin.rs).
+    pub fn set_window(h: isize) {
+        HWND_VAL.store(h, Ordering::SeqCst);
+    }
 
     fn hdrop_files(obj: &IDataObject) -> Option<Vec<PathBuf>> {
         let fmt = FORMATETC {
@@ -469,7 +480,9 @@ mod catcher {
             let files = obj.as_ref().and_then(hdrop_files);
             let ok = files.is_some();
             if let Some(f) = files {
-                set_dragged(f);
+                if let Some(tell) = TELL.get() {
+                    tell(f);
+                }
             }
             unsafe { *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
             Ok(())
@@ -493,8 +506,9 @@ mod catcher {
         HWND_VAL.load(Ordering::SeqCst) as _
     }
 
-    pub fn start() {
-        std::thread::spawn(|| unsafe {
+    pub fn start(window: fn(isize), dragged: fn(Vec<PathBuf>)) {
+        let _ = TELL.set(dragged);
+        std::thread::spawn(move || unsafe {
             use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             if OleInitialize(None).is_err() {
@@ -534,9 +548,10 @@ mod catcher {
             }
             // Alpha 1 of 255: practically invisible but still receives the drag.
             SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA);
-            HWND_VAL.store(h as isize, Ordering::SeqCst);
             let target: IDropTarget = Target.into();
             let _ = RegisterDragDrop(HWND(h as _), &target);
+            set_window(h as isize);
+            window(h as isize);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -576,13 +591,24 @@ mod catcher {
 
 #[cfg(not(windows))]
 mod catcher {
-    pub fn start() {}
+    pub fn set_window(_h: isize) {}
+    pub fn start(_window: fn(isize), _dragged: fn(Vec<std::path::PathBuf>)) {}
     pub fn show_at(_x: i32, _y: i32) {}
     pub fn hide() {}
 }
 
 pub fn start() {
-    catcher::start();
+    if crate::admin::needs_helper() {
+        crate::admin::start_helper(catcher::set_window, set_dragged);
+    } else {
+        catcher::start(|_| {}, set_dragged);
+    }
+}
+
+/// Only the catcher, for the helper process.
+#[cfg_attr(feature = "testmode", allow(dead_code))]
+pub fn start_catcher(window: fn(isize), dragged: fn(Vec<PathBuf>)) {
+    catcher::start(window, dragged);
 }
 
 #[cfg(test)]

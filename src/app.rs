@@ -37,6 +37,8 @@ pub struct BridgeApp {
     tray_tried: std::time::Instant,
     /// Result of the last press on the firewall button.
     firewall_note: Option<bool>,
+    /// The message about administrator programs was put away.
+    admin_seen: bool,
     /// Window size on disk, and a new size that has not been still for long enough yet.
     saved_size: Vec2,
     new_size: Option<(Vec2, std::time::Instant)>,
@@ -45,7 +47,7 @@ pub struct BridgeApp {
 impl BridgeApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<String>, start_hidden: bool) -> Self {
         setup_style(&cc.egui_ctx);
-        let draft = core::core().settings();
+        let draft = core::core().settings_copy();
         BridgeApp {
             port_text: draft.port.to_string(),
             draft,
@@ -62,6 +64,7 @@ impl BridgeApp {
             hide_on_start: start_hidden,
             tray_tried: std::time::Instant::now(),
             firewall_note: None,
+            admin_seen: false,
             saved_size: core::load_window_size().into(),
             new_size: None,
         }
@@ -101,6 +104,13 @@ fn setup_style(ctx: &egui::Context) {
             }
         }
     });
+}
+
+fn admin_hint() -> &'static str {
+    t(
+        "Windows asks for permission once. Mouse Bridge is then copied to Program Files and always runs as administrator. A PC that may control this one can then use administrator windows here, too.",
+        "Windows가 한 번 확인을 묻습니다. 이후 Mouse Bridge는 Program Files에 복사되어 항상 관리자 권한으로 실행됩니다. 이 PC를 조종할 수 있는 PC는 이 PC의 관리자 권한 창도 다룰 수 있게 됩니다.",
+    )
 }
 
 fn status_color(st: &LinkState) -> Color32 {
@@ -166,7 +176,7 @@ impl eframe::App for BridgeApp {
         self.draft.port = cur.port;
         self.draft.control = cur.control.clone();
         self.draft.config_version = cur.config_version;
-        if serde_json::to_string(&cur).ok() != serde_json::to_string(&self.draft).ok() {
+        if serde_json::to_string(&*cur).ok() != serde_json::to_string(&self.draft).ok() {
             c.save_options(self.draft.clone());
         }
 
@@ -313,6 +323,28 @@ impl BridgeApp {
         }
         if c.old_copy_running.load(SeqCst) {
             boxed(ui, t("⚠ An older Mouse Bridge (mouse_bridge.exe) is running. Please quit it from the tray.", "⚠ 이전 버전의 Mouse Bridge(mouse_bridge.exe)가 실행 중입니다. 트레이에서 이전 버전을 끝내 주세요."), false);
+        }
+        if c.admin_front.load(SeqCst) && !self.admin_seen && !crate::admin::installed() {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x4a, 0x36, 0x1c))
+                .stroke(Stroke::new(1.0, WARN))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(7.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(t(
+                        "⚠ A program that was in front runs as administrator. While it is in front, Windows hides the mouse from Mouse Bridge, so it can't cross to the other PC.",
+                        "⚠ 관리자 권한으로 실행된 프로그램이 앞에 있었습니다. 그 프로그램이 앞에 있는 동안에는 Windows가 마우스 움직임을 알려 주지 않아 다른 PC로 넘어갈 수 없습니다.",
+                    )).color(Color32::WHITE));
+                    ui.horizontal(|ui| {
+                        if crate::admin::possible() && ui.add(big_button(t("Make it work there too", "관리자 창에서도 사용"), ACCENT)).on_hover_text(admin_hint()).clicked() {
+                            crate::admin::switch(true);
+                        }
+                        if ui.button(t("Not now", "나중에")).clicked() {
+                            self.admin_seen = true;
+                        }
+                    });
+                });
         }
         let port = c.port_error.lock().unwrap().clone();
         if let Some(m) = port {
@@ -479,6 +511,11 @@ impl BridgeApp {
         });
         section(ui, t("Program", "프로그램"), |ui| {
             ui.checkbox(&mut self.draft.start_with_windows, t("Start with Windows (in the tray)", "Windows가 켜지면 자동으로 실행 (트레이에서)"));
+            let mut admin = crate::admin::installed();
+            let label = t("Also work in front of administrator programs", "관리자 권한 프로그램이 앞에 있어도 사용");
+            if ui.add_enabled(admin || crate::admin::possible(), egui::Checkbox::new(&mut admin, label)).on_hover_text(admin_hint()).changed() {
+                crate::admin::switch(admin);
+            }
             ui.checkbox(&mut self.draft.keep_running_when_closed, t("Keep running in the tray when the window is closed", "창을 닫아도 트레이에서 계속 실행"));
             ui.checkbox(&mut self.draft.same_subnet_only, t("Only connect PCs on the same network (first two IP numbers match)", "같은 네트워크(앞 두 자리 IP가 같은)의 PC만 연결"));
             ui.checkbox(&mut self.draft.show_status, t("Show activity in the Log tab", "기록 탭에 활동 내용 보이기"));
@@ -488,7 +525,7 @@ impl BridgeApp {
                 let parsed = self.port_text.trim().parse::<u16>().ok().filter(|p| *p >= 1024);
                 let changed = parsed.is_some_and(|p| p != core::core().settings().port);
                 if ui.add_enabled(changed, egui::Button::new(t("Apply port", "포트 적용"))).on_hover_text(t("Must be the same on every PC (default 15110)", "모든 PC에서 같은 번호여야 합니다 (기본 15110)")).clicked() {
-                    let mut s = core::core().settings();
+                    let mut s = core::core().settings_copy();
                     s.port = parsed.unwrap_or(core::DEFAULT_PORT);
                     core::core().apply(s);
                 }

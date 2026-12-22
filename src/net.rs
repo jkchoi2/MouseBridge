@@ -6,8 +6,8 @@
 use crate::lang::{t, tr};
 use crate::core::{self, LinkState, Nearby, PairAsk, SLOTS};
 use crate::pairing;
-use crate::proto::{intro_frame, read_frame, read_intro, write_frame, Cipher, Intro, Msg};
-use std::collections::HashMap;
+use crate::proto::{intro_frame, plain_pieces, read_frame, read_intro, write_frame, Cipher, Intro, Joiner, Msg, FEATURES};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender, TryRecvError};
@@ -484,14 +484,18 @@ fn run_link(stream: TcpStream, dialed_slot: Option<usize>, peer: Option<SocketAd
 
     // 3. Sealed link with the key only this pair knows.
     let cipher = Cipher::from_bytes(&key);
-    if write_frame(&mut writer, &cipher.seal(&Msg::Hello { name: me, version: VERSION })).is_err() {
+    if write_frame(&mut writer, &cipher.seal(&Msg::Hello { name: me, version: FEATURES })).is_err() {
         return true;
     }
     let Ok(first) = read_frame(&mut reader) else { return true };
-    if !matches!(cipher.open(&first), Some(Msg::Hello { .. })) {
-        core::log(tr!("Closed the link to {name}: the encryption keys do not match", "{name}과(와) 암호가 맞지 않아 연결을 끊었습니다"));
-        return true;
-    }
+    // Version 0.5.0 says 3 here and gets big messages whole.
+    let parts = match cipher.open(&first) {
+        Some(Msg::Hello { version, .. }) => version >= 4,
+        _ => {
+            core::log(tr!("Closed the link to {name}: the encryption keys do not match", "{name}과(와) 암호가 맞지 않아 연결을 끊었습니다"));
+            return true;
+        }
+    };
     // Only now is it certain who this is.
     if let Some(p) = peer {
         seen().lock().unwrap().insert(name.to_lowercase(), p.ip());
@@ -543,7 +547,7 @@ fn run_link(stream: TcpStream, dialed_slot: Option<usize>, peer: Option<SocketAd
     c.settle_control(&name);
     {
         let s = c.settings();
-        send(slot, Msg::Layout { order: s.order(), stamp: s.layout_stamp, control: s.control });
+        send(slot, Msg::Layout { order: s.order(), stamp: s.layout_stamp, control: s.control.clone() });
     }
     if fresh {
         core::log(tr!("Connected to {name} ({ip})", "{name}에 연결되었습니다 ({ip})"));
@@ -552,37 +556,53 @@ fn run_link(stream: TcpStream, dialed_slot: Option<usize>, peer: Option<SocketAd
     let wstream = writer.try_clone().ok();
     let wcipher = Cipher::from_bytes(&key);
     let writer_thread = thread::spawn(move || {
+        crate::system::raise_priority();
         let mut last_sent = Instant::now();
+        // Parts of a big message (a large copied image), sent between mouse messages.
+        let mut pieces: VecDeque<Vec<u8>> = VecDeque::new();
         loop {
             if core::core().generation() != generation {
                 break;
             }
-            // Mouse and keys first, then one file piece, then wait briefly for either.
+            // Mouse and keys first, then one piece of a big message, then one file piece,
+            // then wait briefly for any of them.
             let msg = match rx.try_recv() {
-                Ok(m) => m,
+                Ok(m) => Some(m),
                 Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) if !pieces.is_empty() => None,
                 Err(TryRecvError::Empty) => match brx.try_recv() {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
                     Err(_) => match rx.recv_timeout(Duration::from_millis(15)) {
-                        Ok(m) => m,
+                        Ok(m) => Some(m),
                         Err(RecvTimeoutError::Timeout) => {
                             if last_sent.elapsed() < PING_EVERY {
                                 continue;
                             }
-                            Msg::Ping
+                            Some(Msg::Ping)
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     },
                 },
             };
+            let plain = match msg {
+                Some(m) => {
+                    let mut p = plain_pieces(&m, parts);
+                    let first = p.remove(0);
+                    pieces.extend(p);
+                    first
+                }
+                None => pieces.pop_front().unwrap_or_default(),
+            };
             last_sent = Instant::now();
-            if write_frame(&mut writer, &wcipher.seal(&msg)).is_err() {
+            if write_frame(&mut writer, &wcipher.seal_plain(&plain)).is_err() {
                 break;
             }
         }
         let _ = writer.shutdown(Shutdown::Both);
     });
 
+    crate::system::raise_priority();
+    let mut joiner = Joiner::default();
     loop {
         if c.generation() != generation {
             break;
@@ -590,6 +610,11 @@ fn run_link(stream: TcpStream, dialed_slot: Option<usize>, peer: Option<SocketAd
         let Ok(frame) = read_frame(&mut reader) else { break };
         match cipher.open(&frame) {
             Some(Msg::Ping) | Some(Msg::Hello { .. }) => {}
+            Some(Msg::Part { last, bytes }) => match joiner.add(last, bytes) {
+                Ok(Some(m)) => crate::dispatch(slot, m),
+                Ok(None) => {}
+                Err(()) => break,
+            },
             Some(m) => crate::dispatch(slot, m),
             None => break,
         }
