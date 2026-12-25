@@ -40,21 +40,23 @@ Quit *Mouse without Borders* first if you use it: two such programs fight over t
 - Right after crossing, going back the same way needs a short push, so a wobbling hand doesn't send the cursor back and forth.
 - The log is in `%APPDATA%\MouseBridge\log.txt`. It never contains what you copy or type.
 
-## Administrator programs
+## Administrator programs and the lock screen
 
 While a program that runs as administrator is in front (Task Manager, some trading and
-security programs), Windows hides the mouse from ordinary programs, and the cursor can't
-leave that PC. Turn on **Settings > Also work in front of administrator programs** and
-answer *Yes* once. Mouse Bridge then copies itself to `C:\Program Files\MouseBridge` and
-runs as administrator from then on, without asking again.
+security programs), Windows hides the mouse from ordinary programs. The lock and sign-in
+screens are out of reach of every program. For both, Mouse Bridge runs as administrator
+by default: the first time you start it, Windows asks once for permission. After *Yes*,
+Mouse Bridge copies itself to `C:\Program Files\MouseBridge`, runs as administrator from
+then on without asking again, and installs the service *Mouse Bridge (lock screen)*.
 
-- It is needed on the PC whose mouse you use. Turn it on for a controlled PC as well if you want to use its administrator windows. The controlling PC can then operate those too.
+- Answer *Yes* on every PC: the one whose mouse you use, and the controlled ones (their administrator windows and lock screen then work from the other PC too).
+- If you answered *No*, turn on **Settings > Also work in front of administrator programs** later.
 - To update, start the newer `MouseBridge.exe` and answer *Yes*.
-- Turning the option off removes the copy and goes back to your own file.
+- Turning the option off removes the copy and the service and goes back to your own file.
 
 ## Limits
 
-- The lock screen and the dimmed permission screen of Windows cannot be controlled. Windows run as administrator can only be controlled with the option above.
+- The lock screen and sign-in screen can be used from another PC only with the administrator option above (it adds a small Windows service, like the original). Click or press a key to lift the lock picture, then type the password. Ctrl+Alt+Del can't be sent; Windows doesn't allow it.
 - Input from remote desktop tools (such as Chrome Remote Desktop) and from macro programs always stays on the PC it was made on. It never crosses to another PC, and a click from it brings the mouse back to that PC.
 - With that option on, files dragged from a network drive letter (such as `Z:`) may not be found.
 - Files are copied by dragging, not with Ctrl+C / Ctrl+V.

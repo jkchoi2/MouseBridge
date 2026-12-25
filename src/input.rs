@@ -1207,6 +1207,10 @@ mod platform {
     }
 
     fn send_mouse(dx: i32, dy: i32, data: i32, flags: u32) {
+        // On the lock screen the input goes through the agent (see secure.rs).
+        if crate::secure::input_elsewhere() && crate::secure::mouse(dx, dy, data, flags) {
+            return;
+        }
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -1252,6 +1256,9 @@ mod platform {
         }
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if crate::secure::input_elsewhere() && crate::secure::key(vk, scan, flags) {
+            return;
         }
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -1345,6 +1352,14 @@ mod platform {
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 if msg.message == WM_TIMER {
+                    // On the lock screen no hook of the person's session is called.
+                    if crate::secure::input_elsewhere() {
+                        LAST_MOUSE.store(GetTickCount(), SeqCst);
+                        LAST_KEY.store(GetTickCount(), SeqCst);
+                        last_pos = cursor_pos();
+                        last_seen = LAST_MOUSE.load(SeqCst);
+                        continue;
+                    }
                     if hook_missed_input() {
                         REDO_MOUSE.store(true, SeqCst);
                         REDO_KEY.store(true, SeqCst);

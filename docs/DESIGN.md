@@ -46,6 +46,15 @@
 - Copies signal each other with named events: anyone may ask for the window, only an administrator may ask it to quit.
 - Explorer can't drop on an administrator's window, so `--catcher`, a helper with Explorer's rights, holds the catcher window and opens the folder with received files. It talks through its standard input and output and ends with the main program.
 
+## Lock screen
+
+- Administrator mode is the default: the first start by the person (not the hidden start with Windows) that finds no installed copy asks Windows once (`admin_offered` in the settings). *No* leaves the ordinary way; the Settings option still turns it on.
+- The lock and sign-in screens live on the secure desktop (`WinSta0\Winlogon`); nothing in the person's session can put input there, even as administrator.
+- `--admin-install` also installs the service `MouseBridgeSvc` (LocalSystem, `--service`). Every 2 seconds it makes sure the active console session has an agent (`--secure-agent`): the same file with the service's rights, its token moved to that session, started on `winsta0\winlogon`.
+- While the input desktop is not `Default`, `send_mouse` and `key` send 20-byte records through `\\.\pipe\MouseBridge.Secure.<session>`; the agent follows the input desktop and calls `SendInput`.
+- The pipe only admits SYSTEM and elevated administrators, and the agent only serves the installed file. The program only talks to a pipe whose server runs as SYSTEM, so a program that takes the name first can't read a password typed there.
+- `MouseBridge.exe --secure-selftest <file>` (installed copy, as administrator) locks the PC, moves the cursor through the agent and writes down what happened.
+
 ## Clipboard
 
 - The clipboard's change counter is checked every 100 ms, and a copy is sent once it has been still for 300 ms.

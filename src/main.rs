@@ -12,6 +12,7 @@ mod lang;
 mod net;
 mod pairing;
 mod proto;
+mod secure;
 mod system;
 #[cfg(feature = "testmode")]
 mod testmode;

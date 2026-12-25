@@ -2,7 +2,7 @@
 // (MB_VERSION) and for the file's Properties in Windows (Details tab).
 
 /// The fourth number of the version: raise it for a release that changes only a little.
-const REVISION: u64 = 1;
+const REVISION: u64 = 2;
 
 fn main() {
     let part = |n: &str| std::env::var(n).unwrap().parse::<u64>().unwrap();

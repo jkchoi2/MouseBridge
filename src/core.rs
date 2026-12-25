@@ -78,6 +78,9 @@ pub struct Settings {
     /// 0 in files written before this field existed.
     #[serde(default)]
     pub config_version: u32,
+    /// The administrator mode (with the lock screen service) was offered once already.
+    #[serde(default)]
+    pub admin_offered: bool,
 }
 
 impl Default for Settings {
@@ -103,6 +106,7 @@ impl Default for Settings {
             layout_stamp: 0,
             control: Control::Unset,
             config_version: CONFIG_VERSION,
+            admin_offered: false,
         }
     }
 }

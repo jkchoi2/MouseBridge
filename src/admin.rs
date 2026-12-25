@@ -205,6 +205,8 @@ mod imp {
         let sid = my_sid().ok_or("SID")?;
         std::fs::create_dir_all(&dir).map_err(e)?;
         quit_running()?;
+        // The lock screen service runs the installed file too.
+        crate::secure::stop_service();
         if exe.exists() {
             std::fs::rename(&exe, dir.join(format!("old-{}.exe", core::now_ms()))).map_err(e)?;
         }
@@ -214,6 +216,8 @@ mod imp {
             std::fs::write(dir.join("source.txt"), source.to_string_lossy().as_bytes()).map_err(e)?;
             create_task(&dir, &exe, &sid)?;
             firewall(&exe);
+            // Without it everything else works; only the lock screen stays out of reach.
+            let _ = crate::secure::install_service(&exe);
             if run_task() { Ok(()) } else { Err("schtasks /run".to_string()) }
         })();
         if done.is_err() {
@@ -260,6 +264,7 @@ mod imp {
         let dir = program_dir().ok_or("Program Files")?;
         let source = std::fs::read_to_string(dir.join("source.txt")).ok().map(PathBuf::from).filter(|p| p.is_file());
         quit_running()?;
+        crate::secure::remove_service();
         tool("schtasks.exe", &["/delete", "/tn", TASK, "/f"]);
         // This very file may be the installed one: it can be renamed now, and is deleted
         // when Windows starts next.
@@ -385,6 +390,20 @@ mod imp {
     /// Special starts and hand-overs. True = this process has nothing more to do.
     pub fn at_start(args: &[String], hidden: bool) -> bool {
         let has = |a: &str| args.iter().any(|x| x == a);
+        if has("--service") {
+            crate::secure::service_main();
+            return true;
+        }
+        if has("--secure-agent") {
+            crate::secure::agent_main();
+            return true;
+        }
+        if let Some(out) = args.iter().position(|a| a == "--secure-selftest").and_then(|i| args.get(i + 1)) {
+            if is_admin() {
+                crate::secure::selftest(out);
+            }
+            return true;
+        }
         if has("--catcher") {
             helper_main();
             return true;
@@ -399,8 +418,19 @@ mod imp {
             }
             return true;
         }
-        if is_admin() || !installed() {
+        if is_admin() {
             return false;
+        }
+        if !installed() {
+            // The administrator mode is the default: offered once, at a start by the
+            // person (never while Windows is starting). Declined = the ordinary way.
+            let mut s = core::load_settings(false);
+            if hidden || s.admin_offered || !possible() || crate::system::another_copy() {
+                return false;
+            }
+            s.admin_offered = true;
+            core::save_settings(&s);
+            return ask_windows("--admin-install");
         }
         // Never a question while Windows is starting.
         if !hidden && is_update() && ask_windows("--admin-install") {
